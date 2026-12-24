@@ -126,7 +126,16 @@ class HealthKitManager {
         }
     }
 
-    /// 睡眠时长，单位小时（归属到醒来的那一天）
+    /// 锻炼分钟数（Apple 锻炼时间），单位分钟（每日总和）。用于「AI 深度分析」展示近期训练量。
+    func fetchExerciseMinutesHistory(days: Int = 14, completion: @escaping ([Date: Double]) -> Void) {
+        fetchDailySum(HKQuantityType(.appleExerciseTime),
+                      unit: .minute(),
+                      days: days) { pairs in
+            completion(Self.toDict(pairs))
+        }
+    }
+
+    /// 睡眠时长，单位小时（归属到醒来的那一天；多设备/多来源重叠样本会先合并去重）
     func fetchSleepHistory(days: Int = 10, completion: @escaping ([Date: Double]) -> Void) {
         let type = HKCategoryType(.sleepAnalysis)
         guard let start = Calendar.current.date(byAdding: .day, value: -days, to: Date()) else {
@@ -139,14 +148,46 @@ class HealthKitManager {
             let cal = Calendar.current
             // 1=旧版睡着, 3=核心睡眠, 4=深睡, 5=快速眼动；排除 0=在床 和 2=清醒
             let asleepValues: Set<Int> = [1, 3, 4, 5]
-            var dict: [Date: Double] = [:]
+            // 先按醒来日收集睡着区间，再合并重叠区间：同一晚 iPhone + Apple Watch 同时记录不会重复累加
+            var intervalsByDay: [Date: [(start: Date, end: Date)]] = [:]
             for s in (samples as? [HKCategorySample] ?? []) where asleepValues.contains(s.value) {
+                guard s.endDate > s.startDate else { continue }
                 let wakeDay = cal.startOfDay(for: s.endDate)
-                dict[wakeDay, default: 0] += s.endDate.timeIntervalSince(s.startDate) / 3600
+                intervalsByDay[wakeDay, default: []].append((s.startDate, s.endDate))
+            }
+            var dict: [Date: Double] = [:]
+            for (wakeDay, intervals) in intervalsByDay {
+                dict[wakeDay] = Self.mergedDuration(of: intervals) / 3600
             }
             completion(dict)
         }
         healthStore.execute(query)
+    }
+
+    /// 合并重叠/相邻区间后的总时长（秒）
+    private static func mergedDuration(of intervals: [(start: Date, end: Date)]) -> Double {
+        let sorted = intervals.sorted { $0.start < $1.start }
+        var total = 0.0
+        var currentStart: Date?
+        var currentEnd: Date?
+        for interval in sorted {
+            if let start = currentStart, let end = currentEnd {
+                if interval.start <= end {
+                    currentEnd = max(end, interval.end)
+                } else {
+                    total += end.timeIntervalSince(start)
+                    currentStart = interval.start
+                    currentEnd = interval.end
+                }
+            } else {
+                currentStart = interval.start
+                currentEnd = interval.end
+            }
+        }
+        if let start = currentStart, let end = currentEnd {
+            total += end.timeIntervalSince(start)
+        }
+        return total
     }
 
     /// 经期日期集合
@@ -265,22 +306,24 @@ class HealthKitManager {
                                    scale: Double = 1,
                                    completion: @escaping ([(Date, Double)]) -> Void) {
         let cal = Calendar.current
-        let end = cal.startOfDay(for: Date())
-        guard let start = cal.date(byAdding: .day, value: -(days - 1), to: end) else {
+        let now = Date()
+        let anchor = cal.startOfDay(for: now)
+        guard let start = cal.date(byAdding: .day, value: -(days - 1), to: anchor) else {
             completion([])
             return
         }
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: Date())
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: now)
         var interval = DateComponents()
         interval.day = 1
         let query = HKStatisticsCollectionQuery(quantityType: type,
                                                 quantitySamplePredicate: predicate,
                                                 options: .discreteAverage,
-                                                anchorDate: end,
+                                                anchorDate: anchor,
                                                 intervalComponents: interval)
         query.initialResultsHandler = { _, results, _ in
             var pairs: [(Date, Double)] = []
-            results?.enumerateStatistics(from: start, to: end) { stats, _ in
+            // 统计到今天当前时刻：否则"今日 HRV / 今日静息心率 / 今日血氧"永远缺失
+            results?.enumerateStatistics(from: start, to: now) { stats, _ in
                 if let v = stats.averageQuantity()?.doubleValue(for: unit) {
                     pairs.append((stats.startDate, v * scale))
                 }
@@ -294,22 +337,23 @@ class HealthKitManager {
     private func fetchDailySum(_ type: HKQuantityType, unit: HKUnit, days: Int,
                                completion: @escaping ([(Date, Double)]) -> Void) {
         let cal = Calendar.current
-        let end = cal.startOfDay(for: Date())
-        guard let start = cal.date(byAdding: .day, value: -(days - 1), to: end) else {
+        let now = Date()
+        let anchor = cal.startOfDay(for: now)
+        guard let start = cal.date(byAdding: .day, value: -(days - 1), to: anchor) else {
             completion([])
             return
         }
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: Date())
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: now)
         var interval = DateComponents()
         interval.day = 1
         let query = HKStatisticsCollectionQuery(quantityType: type,
                                                 quantitySamplePredicate: predicate,
                                                 options: .cumulativeSum,
-                                                anchorDate: end,
+                                                anchorDate: anchor,
                                                 intervalComponents: interval)
         query.initialResultsHandler = { _, results, _ in
             var pairs: [(Date, Double)] = []
-            results?.enumerateStatistics(from: start, to: end) { stats, _ in
+            results?.enumerateStatistics(from: start, to: now) { stats, _ in
                 if let v = stats.sumQuantity()?.doubleValue(for: unit) {
                     pairs.append((stats.startDate, v))
                 }

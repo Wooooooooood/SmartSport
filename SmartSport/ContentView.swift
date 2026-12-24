@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 struct ContentView: View {
     @AppStorage("hasCompletedOnboarding") private var hasOnboarded = false
@@ -29,6 +30,9 @@ struct ContentView: View {
                     .tag(2)
             }
             .accentColor(Color(red: 0, green: 0.83, blue: 0.67))
+            .onReceive(NotificationCenter.default.publisher(for: .switchToSettingsTab)) { _ in
+                selectedTab = 2
+            }
         } else {
             OnboardingView()
         }
